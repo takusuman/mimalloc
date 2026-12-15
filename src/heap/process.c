@@ -26,13 +26,13 @@ static const mi_page_t mi_page_empty = {
   MI_ATOMIC_VAR_INIT(0),  // xthread_id
   NULL,                   // page_start
   NULL,                   // free
+  NULL,                   // local_free
+  MI_ATOMIC_VAR_INIT(0),  // block_size
   #if MI_SIZE_SIZE >= 8
   {0},                    // xused
   #else
   {0,0,0},                // xused
   #endif
-  NULL,                   // local_free
-  0,                      // block_size
   #if MI_PAGE_META_IS_ALIGNED
   MI_ATOMIC_VAR_INIT(NULL),  // self
   #endif
@@ -85,7 +85,7 @@ static const mi_page_t mi_page_empty = {
 
 
 // Empty page queues for every bin
-#define QNULL(sz)  { NULL, NULL, 0, (sz)*sizeof(size_t), 0 }
+#define QNULL(sz)  { NULL, NULL, 0, (uint32_t)((sz)*sizeof(size_t)) }
 #define MI_PAGE_QUEUES_EMPTY \
   { QNULL(1), \
     QNULL(     1), QNULL(     2), QNULL(     3), QNULL(     4), QNULL(     5), QNULL(     6), QNULL(     7), QNULL(     8), /* 8 */ \
@@ -174,6 +174,7 @@ mi_decl_hidden mi_decl_cache_align const mi_theap_t _mi_theap_empty = {
   NULL, NULL,             // tnext, tprev
   NULL, NULL,             // hnext, hprev
   MI_PAGE_QUEUES_EMPTY,
+  { 0 },                  // xcollect_score
   MI_MEMID_STATIC,
   { 0, false, false, { { NULL, NULL, NULL, 0 } } },
   MI_STATS_NULL,          // stats
@@ -773,7 +774,14 @@ void _mi_thread_done(mi_ptr_signed(mi_theap_t) signed_theap_main)
 void mi_thread_set_in_threadpool(void) mi_attr_noexcept {
   mi_thread_init();
   mi_tld_t* const tld = _mi_thread_tld();
-  if (tld!=NULL) { tld->is_in_threadpool = true; }
+  if (tld==NULL || tld->is_in_threadpool) return;
+  tld->is_in_threadpool = true;
+  // update the theaps that were already created (at least the main theap by `mi_thread_init`)
+  mi_lock(&tld->theaps_lock) {
+    for (mi_theap_t* theap = tld->theaps; theap != NULL; theap = theap->tnext) {
+      _mi_theap_set_in_threadpool(theap);
+    }
+  }
 }
 
 
@@ -840,6 +848,9 @@ static void mi_process_init_once(void) {
   __mi_thread_id_helper = NULL;
   #endif
   _mi_verbose_message("process init: 0x%zx\n", _mi_thread_id());
+  #if MI_SIZE_BITS >= 64
+  mi_assert_internal(sizeof(mi_theap_t) <= MI_SMALL_MAX_OBJ_SIZE);  // so theap records are allocated in small pages (on 32-bit they use medium pages)
+  #endif
 
   _mi_detect_cpu_features();
   _mi_options_init();        // read environment (if possible)
@@ -933,7 +944,7 @@ static void mi_process_unwind_once(void)
   // or C-runtime termination code.
   mi_subproc_t* subproc_main = _mi_subproc_main();
   // other threads may still allocate after `exit` (until the OS terminates them) so we keep the process TLS keys (issue #1518)
-  const bool other_threads = (mi_atomic_load_acquire(&subproc_main->thread_count) > (_mi_thread_is_initialized() ? 1 : 0));
+  const bool other_threads = (mi_atomic_load_acquire(&subproc_main->thread_count) > (size_t)(_mi_thread_is_initialized() ? 1 : 0));
   if (mi_option_is_enabled(mi_option_destroy_on_exit)) {
     _mi_subprocs_unsafe_destroy_all(); // destroys all mi_subprocs, arenas, thread locals, and the page_map!
   }

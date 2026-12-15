@@ -56,9 +56,11 @@ static mi_decl_noinline mi_page_t* mi_page_queue_find_free_ex(mi_theap_t* theap,
   size_t count = 0;
   long candidate_limit = 0;          // we reset this on the first candidate to limit the search
   long page_full_retain = (pq->block_size > MI_SMALL_MAX_OBJ_SIZE ? 0 : theap->page_full_retain); // only retain small pages
+  mi_assert_internal(mi_theap_contains_queue(theap, pq));
+  uint16_t* const xcollect_score = &theap->xcollect_score[pq - theap->pages];
   if (page_full_retain >= 0) {
     // adaptively retain more full pages when cross-thread frees keep reviving them (producer/consumer patterns)
-    page_full_retain += (long)(pq->xcollect_score >> MI_XCOLLECT_SCORE_SHIFT);
+    page_full_retain += (long)(*xcollect_score >> MI_XCOLLECT_SCORE_SHIFT);
   }
   mi_page_t* page_candidate = NULL;  // a page with free space
   #if (MI_SECURE_REUSE_DELAY > 0)
@@ -84,10 +86,10 @@ static mi_decl_noinline mi_page_t* mi_page_queue_find_free_ex(mi_theap_t* theap,
       immediate_available = mi_page_immediate_available(page);
       if (collected_xfree && immediate_available) {
         // a cross-thread free revived this page: retaining such pages avoids an abandon/reclaim round-trip
-        pq->xcollect_score = mi_min(pq->xcollect_score + MI_XCOLLECT_SCORE_INC, MI_XCOLLECT_SCORE_MAX);
+        *xcollect_score = (uint16_t)mi_min(*xcollect_score + MI_XCOLLECT_SCORE_INC, MI_XCOLLECT_SCORE_MAX);
       }
-      else if (pq->xcollect_score > 0) {
-        pq->xcollect_score--;
+      else if (*xcollect_score > 0) {
+        (*xcollect_score)--;
       }
     }
 
@@ -248,11 +250,11 @@ static inline mi_page_t* mi_page_queue_find_free(mi_theap_t* theap, mi_page_queu
   return page;
 }
 
-// Allocate a singleton for a large block or a large alignment, from an arena or the OS.
+// Allocate a singleton for a large block, a large alignment, or a reserve, from an arena or the OS.
 static mi_page_t* mi_singleton_page_alloc(mi_theap_t* theap, size_t size, mi_singleton_align_t singleton_align, mi_page_queue_t* pq) {
   _mi_theap_qsbr_collect_delayed(theap);
   _mi_theap_collect_singleton_pages(theap);
-  const size_t block_size = mi_bounds_size(_mi_os_good_alloc_size(size));
+  const size_t block_size = mi_bounds_size(_mi_os_good_alloc_size(size == 0 ? 1 : size));  // (a reserve can have size 0)
   // on CHERI, very large blocks need a large alignment for exact bounds: use an OS aligned page then (see `mi_page_meta_in_front_block_start`)
   const size_t bounds_align = mi_bounds_align(block_size);
   size_t page_alignment = mi_singleton_alignment(singleton_align);
@@ -260,7 +262,7 @@ static mi_page_t* mi_singleton_page_alloc(mi_theap_t* theap, size_t size, mi_sin
     page_alignment = mi_max(page_alignment, mi_max(bounds_align, 2*MI_PAGE_MAX_OVERALLOC_ALIGN));
   }
   mi_assert_internal(mi_page_queue_is_singleton(pq));
-  mi_page_t* page = _mi_page_fresh_alloc(theap, pq, block_size, page_alignment, mi_singleton_align_offset(singleton_align));
+  mi_page_t* page = _mi_page_fresh_alloc(theap, pq, block_size, page_alignment, singleton_align);
   if (page != NULL) {
     mi_assert_internal(mi_page_block_size(page) >= size);
     mi_assert_internal(mi_page_immediate_available(page));
@@ -457,7 +459,7 @@ mi_decl_func_align mi_decl_restrict void* _mi_malloc_generic(mi_theap_t* theap, 
   #if !MI_THEAP_INITASNULL
   mi_assert_internal(theap != NULL);
   #endif
-  mi_assert_internal(mi_singleton_is_none(singleton_align) || mi_singleton_alignment(singleton_align) > MI_PAGE_MAX_OVERALLOC_ALIGN);
+  mi_assert_internal(mi_singleton_alignment(singleton_align) == 0 || mi_singleton_alignment(singleton_align) > MI_PAGE_MAX_OVERALLOC_ALIGN);
   mi_page_t* page = NULL;
 
   // fast path objects that fit in a small page

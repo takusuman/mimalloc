@@ -127,9 +127,10 @@ typedef struct mi_memid_s {
   bool          is_os_huge : 1;     // `true` if this OS allocation must be freed as huge OS pages
   bool          guard_front : 1;    // `true` if a page has a guard page in front of its blocks (see `arena/arena-page-alloc.c:mi_theap_page_guards`)
   bool          guard_end : 1;      // `true` if a page has a guard page right after its blocks
+  bool          is_reserved : 1;    // `true` if this OS allocation was explicitly reserved larger to grow in place
 } mi_memid_t;
 
-#define MI_MEMID_INIT(kind)   {{{NULL,0,0}}, kind, true /* pinned */, true /* committed */, false /* zero */, false /* memtag */, false /* os huge */, false, false /* guard front and end */ }
+#define MI_MEMID_INIT(kind)   {{{NULL,0,0}}, kind, true /* pinned */, true /* committed */, false /* zero */, false /* memtag */, false /* os huge */, false, false /* guard front and end */, false /* reserved */ }
 #define MI_MEMID_STATIC       MI_MEMID_INIT(MI_MEM_STATIC)
 
 
@@ -226,15 +227,16 @@ static inline mi_used_t mi_xused_used_reset(mi_used_t xused) { xused.used_alloc 
 //   are in the `pages_abandoned` lists of an arena, these are called "mapped" abandoned pages).
 // - page flags are in the bottom 3 bits of `xthread_id` for the fast path in `mi_free`.
 // - The layout below is optimized for `alloc/free.c:mi_free` and `alloc/alloc.c:mi_page_alloc` -- do not change it without careful consideration.
+// - `xused` is not adjacent to `free` or `local_free` to avoid paired loads/stores (`ldp`/`stp`) which can stall store-to-load forwarding.
 // - the alignment must be at least the memory tag unit with MTE.
 
 typedef struct mi_decl_align(64) mi_page_s {
   _Atomic(mi_thread_id_t)   xthread_id;        // thread this page belongs to. (= `theap->thread_id (or 0 or 4 if abandoned) | page_flags`)
   uint8_t*                  page_start;        // const: start of the blocks (on CHERI, the capability from which all blocks are derived)
   mi_block_t*               free;              // list of available free blocks (`malloc` allocates from this list)
-  mi_used_t                 xused;             // number of blocks in use (including blocks in `thread_free`) (and the allocated count for statistics)
   mi_block_t*               local_free;        // list of deferred free blocks by this thread (migrates to `free`)
-  size_t                    block_size;        // const: size available in each block (always `>0`)
+  _Atomic(size_t)           block_size;        // size available in each block (always `>0`) (atomic as the owner can grow a singleton in place)
+  mi_used_t                 xused;             // number of blocks in use (including blocks in `thread_free`) (and the allocated count for statistics)
   #if (MI_PAGE_META_IS_ALIGNED)
   _Atomic(struct mi_page_s*) self;             // points to the actual page info (for pages that span multiple slices)
   #endif
@@ -311,9 +313,8 @@ typedef struct mi_tld_s mi_tld_t;   // defined below
 typedef struct mi_page_queue_s {
   mi_page_t* first;
   mi_page_t* last;
-  size_t     count;
-  size_t     block_size;
-  size_t     xcollect_score;          // how often full pages here revived by cross-thread frees
+  uint32_t   count;
+  uint32_t   block_size;
 } mi_page_queue_t;
 
 // Random context
@@ -321,7 +322,7 @@ typedef struct mi_random_cxt_s {
   uint32_t input[16];
   uint32_t output[16];
   int      output_available;
-  bool     weak;
+  bool     is_weak;
 } mi_random_ctx_t;
 
 
@@ -434,6 +435,7 @@ struct mi_theap_s {
 
   // page queues
   mi_page_queue_t       pages[MI_BIN_COUNT];                 // queue of pages for each size class (or "bin")
+  uint16_t              xcollect_score[MI_BIN_COUNT];        // per queue: how often full pages are revived by cross-thread frees
   mi_memid_t            memid;                               // provenance of the theap struct itself (meta or os)
   mi_free_batch_t       free_batch;
   mi_stats_t            stats;                               // thread-local statistics
@@ -494,7 +496,6 @@ typedef struct mi_heap_s {
   mi_lock_t             os_abandoned_pages_lock;        // lock for the os abandoned pages list (this lock protects list operations)
 
   _Atomic(mi_arena_pages_t*) arena_pages[MI_MAX_ARENAS]; // track owned and abandoned pages in the arenas (entries can be NULL)
-  mi_lock_t             arena_pages_lock;                // lock to update the arena_pages array
   mi_memid_t            memid;                           // provenance of the heap memory
   mi_stats_t            stats;                           // statistics for this heap; periodically updated by merging from each theap
   #if MI_QSBR

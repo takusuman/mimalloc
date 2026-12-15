@@ -54,12 +54,12 @@ static mi_decl_noinline mi_decl_restrict void* mi_theap_malloc_guarded_aligned(m
 
 
 // Fallback aligned allocation that over-allocates -- split out for better codegen
-static mi_decl_noinline void* mi_theap_malloc_zero_aligned_at_overalloc(mi_theap_t* const theap, const size_t size, const size_t alignment, const size_t offset, const bool zero, mi_page_t** ppage) mi_attr_noexcept
+// (`singleton_align` can reserve room to grow in place, but is replaced for large alignments)
+static mi_decl_noinline void* mi_theap_malloc_zero_aligned_at_overalloc(mi_theap_t* const theap, const size_t size, const size_t alignment, const size_t offset, const bool zero, mi_singleton_align_t singleton_align, mi_page_t** ppage) mi_attr_noexcept
 {
   mi_assert_internal(size <= (MI_MAX_ALLOC_SIZE - MI_PADDING_SIZE));
   mi_assert_internal(mi_alignment_is_valid(alignment));
 
-  mi_singleton_align_t singleton_align = mi_singleton_align_none(zero, false);
   size_t oversize;
   mi_page_t* page;
   if mi_unlikely(alignment > MI_PAGE_MAX_OVERALLOC_ALIGN) {
@@ -182,7 +182,7 @@ static mi_decl_func_align mi_decl_noinline void* mi_theap_malloc_zero_aligned_at
   }
 
   // fall back to over-allocation
-  return mi_theap_malloc_zero_aligned_at_overalloc(theap,size,alignment,offset,zero,ppage);
+  return mi_theap_malloc_zero_aligned_at_overalloc(theap,size,alignment,offset,zero,mi_singleton_align_none(zero, false),ppage);
 }
 
 
@@ -367,18 +367,27 @@ static void* mi_theap_realloc_zero_aligned_at(mi_theap_t* theap, void* p, size_t
   if (p == NULL) return mi_theap_malloc_zero_aligned_at(theap,newsize,alignment,offset,zero,NULL);
   const size_t size = mi_usable_size(p);
   if (oldsize > size) { oldsize = size; }
-  const mi_page_t* const page = mi_ptr_page(p);
-  if (mi_realloc_is_in_place(page,size,newsize) && ((mi_addr(p) + offset) & (alignment-1)) == 0 &&
-      theap != NULL && mi_page_heap(page) == mi_theap_heap_peek(theap)) {
+  mi_page_t* const page = mi_ptr_page(p);
+  if mi_unlikely(page == NULL || !mi_realloc_check_same_heap(theap,page,p)) return NULL;
+  const bool is_aligned = (((mi_addr(p) + offset) & (alignment-1)) == 0);
+  if (is_aligned && mi_realloc_can_shrink_in_place(page,p,size,newsize) && mi_realloc_can_stay_in_place(page,p,size)) {
     // reallocation still fits, is aligned, in the same heap, and has not too much waste
+    mi_realloc_resample_in_place(theap, page, p, newsize);
     if (zero && newsize > oldsize) { mi_memzero((uint8_t*)p + oldsize, size - oldsize); }
-    mi_realloc_shrink_in_place(page, p, newsize, size);
+    mi_page_try_reset_tail(page, p, newsize, size);
     return mi_ptr_bounded(p, mi_bounds_user_size(newsize));
+  }
+  void* const grown = (is_aligned ? mi_realloc_try_grow_in_place(theap,page,p,size,oldsize,newsize,zero,false) : NULL);
+  if (grown != NULL) {
+    return grown;
   }
   else {
     // note: we don't zero allocate upfront so we only zero initialize the expanded part (at the cost of calling mi_usable_size)
+    // (past the remap threshold we over-allocate in a reservation, unless a large alignment needs its own singleton)
+    const mi_singleton_align_t reserve = (alignment <= MI_PAGE_MAX_OVERALLOC_ALIGN ? _mi_realloc_copy_align(page,size,newsize) : mi_singleton_align_none(false,false));
     mi_page_t* newpage;
-    void* const newp = mi_theap_malloc_zero_aligned_at(theap,newsize,alignment,offset,false/*zero?*/,&newpage);
+    void* const newp = (mi_singleton_is_none(reserve) ? mi_theap_malloc_zero_aligned_at(theap,newsize,alignment,offset,false/*zero?*/,&newpage)
+                                                      : mi_theap_malloc_zero_aligned_at_overalloc(theap,newsize,alignment,offset,false,reserve,&newpage));
     if (newp != NULL) {
       const size_t copy_size = (newsize > oldsize ? oldsize : newsize);
       const size_t usable    = _mi_page_usable_size(newpage,newp);
@@ -386,7 +395,7 @@ static void* mi_theap_realloc_zero_aligned_at(mi_theap_t* theap, void* p, size_t
       if (zero && usable > copy_size) {
         mi_memzero((uint8_t*)newp + copy_size, usable - copy_size);
       }
-      mi_memcpy(newp, p, copy_size); // cannot be aligned due to abitrary offset... (todo: require offset to be a multiple of sizeof(void*)?)
+      _mi_realloc_copy(newpage, newp, page, p, copy_size);
       mi_free(p); // only free if successful
     }
     return newp;

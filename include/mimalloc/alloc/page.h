@@ -54,8 +54,9 @@ static inline mi_page_queue_t* mi_page_queue(const mi_theap_t* theap, size_t siz
 
 // Get the block size of a page
 static inline size_t mi_page_block_size(const mi_page_t* page) {
-  mi_assert_internal(page->block_size > 0);
-  return page->block_size;
+  const size_t block_size = mi_atomic_load_relaxed(&page->block_size);
+  mi_assert_internal(block_size > 0);
+  return block_size;
 }
 
 // Page start
@@ -95,9 +96,10 @@ static inline size_t mi_page_info_size(void) {
 }
 
 // Can the first block in a page with blocks of size `bsize` have a large cache offset? (see `MI_PAGE_LARGE_CACHE_OFFSET`; smaller blocks use a small cache offset)
+// This includes small blocks that are a multiple of 4 KiB as otherwise all their blocks map to the same cache set (issue #1543).
 static inline bool mi_block_size_has_large_cache_offset(size_t bsize) {
   #if MI_PAGE_LARGE_CACHE_OFFSET
-  return (bsize > MI_SMALL_MAX_OBJ_SIZE);
+  return (bsize > MI_SMALL_MAX_OBJ_SIZE || (bsize != 0 && (bsize % MI_PAGE_OSPAGE_BLOCK_ALIGN2) == 0));
   #else
   return false;
   #endif
@@ -118,10 +120,10 @@ static inline bool mi_block_size_is_medium(size_t bsize) {
 static inline size_t mi_natural_alignment_of_size(size_t bsize) {
   const size_t lowbit = bsize & (~bsize + 1);  // largest power of 2 that divides `bsize`
   if (bsize <= MI_SMALL_SIZE_MAX) return lowbit;                                            // small blocks start at a multiple of their size
-  if (mi_is_power_of_two(bsize) && bsize <= MI_PAGE_MAX_START_BLOCK_ALIGN2) return bsize;   // power-of-two blocks up to 4KiB
   if ((bsize % MI_PAGE_OSPAGE_BLOCK_ALIGN2) == 0) {                                         // multiples of 4KiB are 4KiB aligned (or cache offset unit aligned)
     return (mi_block_size_has_large_cache_offset(bsize) ? MI_PAGE_LARGE_CACHE_OFFSET_UNIT : MI_PAGE_OSPAGE_BLOCK_ALIGN2);
   }
+  if (mi_is_power_of_two(bsize) && bsize <= MI_PAGE_MAX_START_BLOCK_ALIGN2) return bsize;   // power-of-two blocks below 4KiB
   return (lowbit < MI_MAX_ALIGN_SIZE ? lowbit : MI_MAX_ALIGN_SIZE);                         // otherwise blocks start at least `MI_MAX_ALIGN_SIZE` aligned
 }
 
@@ -311,7 +313,24 @@ static inline bool mi_page_reuse_is_delayed(const mi_page_t* page) {
 }
 
 static inline bool mi_page_is_small(const mi_page_t* page) {
-  return (page->block_size <= MI_SMALL_MAX_OBJ_SIZE && !mi_page_is_singleton(page));
+  return (mi_page_block_size(page) <= MI_SMALL_MAX_OBJ_SIZE && !mi_page_is_singleton(page));
+}
+
+// Can `p` in `page` be freed by `mi_free_small` (and thus by `mi_free_sized` with a small size)? Either in a small page,
+// or in a singleton with `p` in its first small page (with the page meta data in front if `mi_free_small` relies on it).
+static inline bool mi_page_can_free_small(const mi_page_t* page, const void* p) {
+  if mi_likely(mi_page_is_small(page)) return true;
+  #if MI_PAGE_META_SMALL_IS_ALIGNED
+  const mi_addr_t start = mi_addr(page);
+  #else
+  const mi_addr_t start = mi_addr(mi_page_slice_start(page));
+  #endif
+  return (mi_page_is_singleton(page) && mi_align_down(mi_addr(p), MI_SMALL_PAGE_SIZE) == start);
+}
+
+// Can `p` in `page` be freed by `mi_free_sized(p,size)`? (as small sizes use `mi_free_small`)
+static inline bool mi_page_can_free_sized(const mi_page_t* page, const void* p, size_t size) {
+  return (size > MI_SMALL_SIZE_MAX || mi_page_can_free_small(page,p));
 }
 
 static inline size_t mi_page_min_commit_size(void) {

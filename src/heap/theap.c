@@ -254,6 +254,15 @@ static void mi_theap_options_init(mi_theap_t* theap, mi_heap_t* heap) {
   theap->is_detached = (theap->tld->thread_id == MI_THREAD_ID_DETACHED);
 }
 
+// If we run as part of a thread pool it is better to not arbitrarily reclaim abandoned pages into our theap
+// (this is checked in `alloc/free.c:mi_free_try_collect_mt`), but abandoning is good in this case:
+// quarter the full page retain (possibly to 0) so blocked threads do not hold on to too much memory.
+void _mi_theap_set_in_threadpool(mi_theap_t* theap) {
+  if (theap->page_full_retain > 0) {
+    theap->page_full_retain = theap->page_full_retain / 4;
+  }
+}
+
 static void mi_theap_detach_from_tld(mi_theap_t* theap);
 static void mi_theap_free_mem(mi_theap_t* theap);
 
@@ -297,18 +306,11 @@ bool _mi_theap_init(mi_theap_t* theap, mi_heap_t* heap, mi_tld_t* tld)
   theap->guard_end = (MI_SECURE >= 5);  // 5 = guard page at the end of each page
 
   if (theap->tld->is_in_threadpool) {
-    // if we run as part of a thread pool it is better to not arbitrarily reclaim abandoned pages into our theap.
-    // this is checked in `alloc/free.c:mi_free_try_collect_mt`
-    // .. but abandoning is good in this case: quarter the full page retain (possibly to 0)
-    // (so blocked threads do not hold on to too much memory)
-    if (theap->page_full_retain > 0) {
-      theap->page_full_retain = theap->page_full_retain / 4;
-    }
+    _mi_theap_set_in_threadpool(theap);
   }
 
   // push on the thread local theaps list
   mi_theap_t* head = NULL;
-  mi_random_ctx_t head_random;
   mi_lock(&theap->tld->theaps_lock) {
     head = theap->tld->theaps;
     theap->tprev = NULL;
@@ -316,7 +318,9 @@ bool _mi_theap_init(mi_theap_t* theap, mi_heap_t* heap, mi_tld_t* tld)
     theap->tld->theaps = theap;
     if (head!=NULL) {
       head->tprev = theap;
-      head_random = head->random;
+      // split in place so `head->random` is initialized only once per thread
+      // (but not for detached theaps as their head may be in use by another thread; these initialize lazily)
+      if (!theap->is_detached) { _mi_random_split(&head->random, &theap->random); }
     }
   }
 
@@ -334,9 +338,6 @@ bool _mi_theap_init(mi_theap_t* theap, mi_heap_t* heap, mi_tld_t* tld)
     //   _mi_random_init(&theap->random);
     // }
 
-  }
-  else {
-    _mi_random_split(&head_random, &theap->random); // &theap->random is used as nonce so it is ok if threads capture the same head->random
   }
   // theap->cookie = _mi_theap_random_next(theap) | 1;
   _mi_theap_guarded_init(theap); // needs theap->random
@@ -379,7 +380,7 @@ mi_theap_t* _mi_theap_alloc(mi_heap_t* heap, mi_tld_t* tld) {
   mi_theap_t* theap;
 
   if (heap->exclusive_arena == NULL) {
-    theap = (mi_theap_t*)_mi_meta_zalloc(heap->subproc, sizeof(mi_theap_t), &memid);
+    theap = (mi_theap_t*)_mi_meta_malloc(heap->subproc, sizeof(mi_theap_t), &memid);  // no need to zero as `_mi_theap_init` initializes all fields
   }
   else {
     // theaps associated with a specific arena are allocated in that arena

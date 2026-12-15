@@ -46,6 +46,7 @@ static const mi_os_mem_config_t mi_os_mem_config_default = {
   true,     // has virtual reserve? (if true we can reserve virtual address space without using commit or physical memory)
   true,     // has reset? (if false, `_mi_prim_reset` is a no-op)
   false,    // has aligned allocation? (if true the OS can directly allocate at a requested alignment)
+  false,    // has remap? (if true memory can be moved to another address without copying)
   false,    // has transparent huge pages? (if true we purge in (aligned) large page size chunks only to not fragment such pages)
   false,    // is elevated? (set in `_mi_os_init`)
   false,    // has pointer authentication? (only detected with `MI_PAC=ON`)
@@ -265,6 +266,14 @@ bool _mi_os_commit(mi_subproc_t* subproc, void* addr, size_t size, bool* is_zero
 // On systems with enough virtual address bits, we can do efficient aligned allocation by using
 // the 2TiB to 30TiB area to allocate those. If we have at least 46 bits of virtual address
 // space (64TiB) we use this technique. (but see issue #939)
+static inline bool mi_os_has_aligned_hint(void) {
+  #if (MI_SIZE_SIZE >= 8) && !defined(MI_NO_ALIGNED_HINT)
+  return (mi_os_mem_config()->virtual_address_bits >= 46);
+  #else
+  return false;
+  #endif
+}
+
 #if (MI_SIZE_SIZE >= 8) && !defined(MI_NO_ALIGNED_HINT) // && !defined(WIN32) && !defined(ANDROID)
 
 // Return a `try_alignment` aligned address that is probably available.
@@ -282,7 +291,7 @@ void* _mi_os_get_aligned_hint(size_t try_alignment, size_t sze)
 {
   // todo: perhaps only do alignment hints if THP is enabled?
   if (try_alignment <= mi_os_mem_config()->alloc_granularity || try_alignment > 16*MI_GiB) return NULL;
-  if (mi_os_mem_config()->virtual_address_bits < 46) return NULL;  // < 64TiB virtual address space
+  if (!mi_os_has_aligned_hint()) return NULL;
 
   size_t req_size = sze + _mi_os_page_size(); // always reserve a bit more to create virtual gaps between hinted blocks.
   req_size += (try_alignment - 1);      // ensure we can align in the requested size
@@ -501,6 +510,59 @@ static void* mi_os_prim_alloc_at(mi_subproc_t* subproc, void* hint_addr, size_t 
   return p;
 }
 
+// Extend the committed suffix; all ends are byte offsets from the original mapping base.
+// First commit into the existing reservation, and only map adjacent memory beyond it if it can be freed as one.
+// Beyond the reservation, try to reserve up to `reserve_end` (and otherwise exactly up to `new_end`).
+static bool mi_os_try_reserve_adjacent(mi_subproc_t* subproc, mi_memid_t* memid, uint8_t* addr, size_t size) {
+  bool large = false, zero = false;
+  void* p = NULL;
+  mi_os_stat_counter_increase(subproc, mmap_calls, 1);
+  if (_mi_prim_alloc(addr, size, 1, false, false, &large, &zero, &p) != 0) return false;
+  if (p != addr) {  // a non-fixed hint cannot replace a live mapping; discard any non-adjacent result
+    if (p!=NULL) { mi_os_prim_free_no_stat(p, size); }
+    return false;
+  }
+  mi_os_stat_increase(subproc, reserved, size);
+  if (!zero) { memid->initially_zero = false; }
+  return true;
+}
+
+bool _mi_os_try_extend(mi_subproc_t* subproc, mi_memid_t* memid, size_t committed_end, size_t new_end, size_t reserve_end) {
+  const size_t reserved = mi_memid_os_size(*memid);
+  mi_assert_internal(mi_memid_is_os(*memid) && committed_end <= reserved);
+  mi_assert_internal(committed_end % _mi_os_page_size() == 0 && new_end % _mi_os_page_size() == 0 && reserve_end % _mi_os_page_size() == 0);
+  if (memid->is_pinned ||
+      !mi_memid_os_size_fits(new_end) || new_end > UINTPTR_MAX - mi_addr(memid->mem.os.base)) return false;
+  if (new_end <= committed_end) return true;
+
+  uint8_t* const base = (uint8_t*)memid->mem.os.base;
+  size_t end = reserved;
+  if (new_end > reserved) {
+    if (!mi_os_mem_config()->has_partial_free || !mi_option_is_enabled(mi_option_os_extend)) return false;  // the adjacent mapping must be freed with the base
+    if (reserve_end > new_end && mi_memid_os_size_fits(reserve_end) && reserve_end <= UINTPTR_MAX - mi_addr(base) &&
+        mi_os_try_reserve_adjacent(subproc, memid, base + reserved, reserve_end - reserved)) {
+      end = reserve_end;
+    }
+    else if (mi_os_try_reserve_adjacent(subproc, memid, base + reserved, new_end - reserved)) {
+      end = new_end;
+    }
+    else {
+      return false;
+    }
+  }
+  if (!_mi_os_commit(subproc, base + committed_end, new_end - committed_end, NULL)) {
+    if (end > reserved) { mi_os_prim_free(subproc, base + reserved, end - reserved, 0, false); }
+    return false;
+  }
+  if (end > reserved) {
+    memid->mem.os.psize = mi_memid_os_pages(end);
+    if (end > new_end) { memid->is_reserved = true; }
+    mi_os_stat_counter_increase(subproc, page_os_extended, 1);
+  }
+  mi_memid_os_set_committed(memid, mi_memid_os_committed(*memid) + (new_end - committed_end));
+  return true;
+}
+
 static void* mi_os_prim_alloc(mi_subproc_t* subproc, size_t size, size_t try_alignment, bool commit, bool allow_large, bool* is_large, bool* is_zero) {
   return mi_os_prim_alloc_at(subproc, NULL /* hint addr */, size, try_alignment, commit, allow_large, is_large, is_zero);
 }
@@ -539,10 +601,10 @@ static void* mi_os_prim_alloc_aligned(mi_subproc_t* subproc, size_t size, size_t
   }
   else {
     // if not aligned, free it, overallocate, and unmap around it
-    // (define MI_NO_ALIGN_FALLBACK_WARNING to silence this benign warning, e.g. when
-    //  stderr output is checked by tests or the address space layout is unusual)
+    // (we only warn if the direct allocation was expected to be aligned; define MI_NO_ALIGN_FALLBACK_WARNING
+    //  to silence this benign warning, e.g. when stderr output is checked by tests or the address space layout is unusual)
     #if !MI_TRACK_ASAN && !defined(MI_NO_ALIGN_FALLBACK_WARNING)
-    if (try_direct_alloc) {
+    if (try_direct_alloc && (mi_os_mem_config()->has_aligned_alloc || mi_os_has_aligned_hint())) {
       _mi_warning_message("unable to allocate aligned OS memory directly, fall back to over-allocation (size: 0x%zx bytes, address: %p, alignment: 0x%zx, commit: %d)\n", size, p, alignment, commit);
     }
     #endif
@@ -874,6 +936,26 @@ bool _mi_os_purge_ex(mi_subproc_t* subproc, void* p, size_t size, bool allow_res
 // to be recommitted if it is to be re-used later on.
 bool _mi_os_purge(mi_subproc_t* subproc, void* p, size_t size) {
   return _mi_os_purge_ex(subproc, p, size, true, size, NULL, NULL, NULL);
+}
+
+// Copy `size` bytes from `src` to `dst` (committed and not overlapping) where the whole OS pages inside `src`
+// are moved by remapping if possible (if `dst` is at the same OS page offset); afterwards `src` has unspecified contents.
+void _mi_os_move(mi_subproc_t* subproc, void* dst, void* src, size_t size) {
+  const size_t psize = _mi_os_page_size();
+  uint8_t* const start = (uint8_t*)mi_align_up_ptr(src, psize);
+  uint8_t* const end   = (uint8_t*)mi_align_down_ptr((uint8_t*)src + size, psize);
+  if (mi_os_mem_config()->has_remap && end > start && (mi_addr(dst) - mi_addr(src)) % psize == 0) {
+    const size_t head = (size_t)(start - (uint8_t*)src);
+    const int err = _mi_prim_remap_move(start, (uint8_t*)dst + head, (size_t)(end - start));
+    if (err == 0) {
+      mi_os_stat_counter_increase(subproc, page_os_remapped, 1);
+      mi_memcpy(dst, src, head);
+      mi_memcpy((uint8_t*)dst + (end - (uint8_t*)src), end, (size_t)((uint8_t*)src + size - end));
+      return;
+    }
+    _mi_verbose_message("unable to remap memory, falling back to copying (error: %d, address: %p, size: 0x%zx bytes)\n", err, src, size);
+  }
+  mi_memcpy(dst, src, size);
 }
 
 
