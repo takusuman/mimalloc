@@ -1,31 +1,26 @@
 /*
  * The Chimera^W Copacabana Linux unified mimalloc configuration.
  * Originally made by Nina Kolesová (q66); received modifications
- * in late 2026 by Luiz Antônio Rangel (takusuman) for mimalloc 3.7.0
+ * in late 2026 by Luiz Antônio Rangel (takusuman) for mimalloc 3.7.i0
+ * Fixes for mimalloc v3 proposed by Daan Leijen (daanx).
  */
-
-/*
- * reduce virt memory usage
- * taks note: I'm not sure if this is still needed on
- * mimalloc >= 3, since versions from the 2.x series
- * were known for consuming more memory than they should.
- * For now, I'll keep these, since Copacabana 0.5 is still
- * a developer release in any case.
- */
-#ifdef MI_DEFAULT_ARENA_RESERVE
-#undef MI_DEFAULT_ARENA_RESERVE
-#define MI_DEFAULT_ARENA_RESERVE 64L*1024L
-#endif
 
 /*
  * These are defined per CMake at build time, but,
  * for the record, here it is:
  *
- * #define MI_LIBC_MUSL ON
  * #define MI_SECURE BASIC
  */
-#define MI_PRIM_HAS_PROCESS_ATTACH 1
+#define MI_LIBC_MUSL 1
 #define MI_NO_GETENV 1
+#define MI_TLS_MODEL_FIXED          1
+#define MI_PRIM_THREAD_POINTER()    ((void**)__pthread_self())
+#define MI_TLS_MODEL_FIXED_DEFAULT  ((int)(offsetof(struct pthread, malloc_tls) / sizeof(void*)))
+#define MI_TLS_MODEL_FIXED_CACHED   (MI_TLS_MODEL_FIXED_DEFAULT + 1)
+#define MI_PRIM_THREAD_ID()         ((size_t)__pthread_self()->malloc_tls[2])
+#define MI_PRIM_HAS_PROCESS_ATTACH  1       /* we call _mi_auto_process_init ourselves */
+#define MI_MALLOC_OVERRIDE          1       /* provides malloc, free, ..., and __libc_malloc etc. */
+#define MI_ENV_PREFIX               "MUSL"  /* read options as MUSL_MIMALLOC_<option> */
 
 /*
  * this would be nice to have, but unfortunately it
@@ -34,9 +29,6 @@
  * some way to make it acceptable...
  */
 #define MI_PADDING 0
-
-/* use smaller segments to accommodate smaller arenas */
-#define MI_SEGMENT_SHIFT (7 + MI_SEGMENT_SLICE_SHIFT)
 
 #include <features.h>
 
