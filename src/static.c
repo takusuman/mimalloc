@@ -27,6 +27,7 @@ terms of the MIT license. A copy of the license can be found in the file
 #endif
 
 #include "mimalloc.h"
+#include "cola1.h"
 
 #include "prim/os.c"
 #include "prim/prim.c"            // includes platform specific prim/<platform>/prim.c
